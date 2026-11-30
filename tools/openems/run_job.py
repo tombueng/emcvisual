@@ -44,10 +44,41 @@ def uniform(a, b, step):
 
 
 def merge(fixed, filler, gap):
-    """Fixed lines plus filler lines that keep at least `gap` from every fixed line."""
+    """Fixed lines plus filler lines that keep at least `gap` from every fixed line and from
+    each other. Vias a fraction of a micrometre apart would otherwise each get a line."""
     fixed = np.unique(np.round(fixed, 4))
-    keep = [v for v in filler if fixed.size == 0 or np.min(np.abs(fixed - v)) >= gap]
-    return np.unique(np.concatenate([fixed, np.round(keep, 4)]))
+    keep = []
+    for v in np.unique(np.round(filler, 4)):
+        if (fixed.size == 0 or np.min(np.abs(fixed - v)) >= gap) and (not keep or v - keep[-1] >= gap):
+            keep.append(v)
+    return np.unique(np.concatenate([fixed, keep]))
+
+
+def snap_map(vals, tol):
+    """Each value (to 0.1 µm) mapped to the first of its cluster. A cluster starts at its
+    lowest value and takes everything less than `tol` above it, so it never spans `tol`."""
+    out, first = {}, None
+    for v in sorted({round(float(v), 4) for v in vals}):
+        if first is None or v - first >= tol:
+            first = v
+        out[v] = first
+    return out
+
+
+def element_snap(job, src, res):
+    """x and y of port, part, strap and capacitor ends, snapped onto shared mesh lines.
+
+    Ends of different elements that lie a few micrometres apart would each get a line, and
+    one cell that narrow cuts the FDTD timestep by orders of magnitude. They share the line
+    of the first of them instead, which moves an end by less than res/16. build() places the
+    elements at the snapped coordinates too: an end that is off its line by a few µm can miss
+    the cell, and openEMS then drops the box ("Unused primitive"). Each element is far longer
+    than res/16 along its direction, so its two ends never land on the same line."""
+    els = src['ports'] + src['lumped'] + src['shorts'] + job.get('caps', [])
+    tol = res / 16
+    sx = snap_map([v for e in els for v in (e['start'][0], e['stop'][0])], tol)
+    sy = snap_map([v for e in els for v in (e['start'][1], e['stop'][1])], tol)
+    return lambda p: [sx[round(float(p[0]), 4)], sy[round(float(p[1]), 4)], p[2]]
 
 
 def mesh_lines(job, src, res):
@@ -63,10 +94,12 @@ def mesh_lines(job, src, res):
     gz = (g['y0'], g['y0'] + (g['ny'] - 1) * g['dy'])
     air = m['airXY']
     # ports, lumped parts and straps need lines at both ends, or they collapse onto one line
+    snap = element_snap(job, src, res)
     fx, fy = [], []
     for e in src['ports'] + src['lumped'] + src['shorts'] + job.get('caps', []):
-        fx += [e['start'][0], e['stop'][0]]
-        fy += [e['start'][1], e['stop'][1]]
+        a, b = snap(e['start']), snap(e['stop'])
+        fx += [a[0], b[0]]
+        fy += [a[1], b[1]]
     # barrels that pass planes of other nets sit on a mesh node, so a small antipad isolates them
     bx = [b['x'] for b in job['barrels'] if b.get('isolate')]
     by = [b['y'] for b in job['barrels'] if b.get('isolate')]
@@ -102,6 +135,7 @@ def build(job, src, res, fmax, sim_path):
     grid = csx.GetGrid()
     grid.SetDeltaUnit(1e-3)
     X, Y, Z = mesh_lines(job, src, res)
+    snap = element_snap(job, src, res)   # elements sit exactly on the lines mesh_lines made
     grid.SetLines('x', X)
     grid.SetLines('y', Y)
     grid.SetLines('z', Z)
@@ -176,7 +210,8 @@ def build(job, src, res, fmax, sim_path):
             cut[li].AddBox([b['x'] - a, b['y'] - a, z], [b['x'] + a, b['y'] + a, z], priority=ISO)
 
     for k, s in enumerate(src['shorts']):
-        copper_own.AddCurve([[s['start'][0], s['stop'][0]], [s['start'][1], s['stop'][1]], [s['start'][2], s['stop'][2]]], priority=OWN)
+        a, b = snap(s['start']), snap(s['stop'])
+        copper_own.AddCurve([[a[0], b[0]], [a[1], b[1]], [a[2], b[2]]], priority=OWN)
     # the board's capacitors as series R-L-C (ESR 20 mΩ, ESL 0.5 nH): they tie the planes
     # together like on the real board; a capacitor that is a strap of this hot loop stays a strap
     strapped = {frozenset(x['label'].split('-')) for x in src['shorts']}
@@ -184,7 +219,7 @@ def build(job, src, res, fmax, sim_path):
         if frozenset(c['label'].split('-')) in strapped:
             continue
         el = csx.AddLumpedElement(f'cap{k}', ny=c['dir'], caps=True, R=c.get('esr', 0.02), L=c.get('esl', 0.5e-9), C=c['c'], LEtype=1)
-        el.AddBox(c['start'], c['stop'], priority=17)
+        el.AddBox(snap(c['start']), snap(c['stop']), priority=17)
 
     # ports and lumped parts above the isolation (it would clear their edges between two pads)
     # and below the source copper (inside the pads the metal wins, the element sits in the gap)
@@ -197,10 +232,10 @@ def build(job, src, res, fmax, sim_path):
             # a parallel bleeder so a charged load does not keep energy forever
             kw.setdefault('R', 10e3)
         el = csx.AddLumpedElement(f'lumped{k}', ny=l['dir'], caps=True, **kw)
-        el.AddBox(l['start'], l['stop'], priority=17)
+        el.AddBox(snap(l['start']), snap(l['stop']), priority=17)
     ports = []
     for k, p in enumerate(src['ports']):
-        start, stop = list(p['start']), list(p['stop'])
+        start, stop = snap(p['start']), snap(p['stop'])
         ports.append(fd.AddLumpedPort(k + 1, p['r'], start, stop, p['dir'], excite=p['excite'], priority=17))
 
     g = job['grid']

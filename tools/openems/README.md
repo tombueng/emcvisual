@@ -49,7 +49,12 @@ licensed under GPL-3.0 and is only installed locally; `run_job.py` belongs to th
   above the keep-out and below the copper.
 - **Grid:** uniform above the board (`res`), additional lines at the ends of each port and
   each lumped component, smoothly coarser outwards (factor ≤ 1.4) up to 4 mm,
-  air 20–25 mm, boundary PML (8 cells).
+  air 20–25 mm, boundary PML (8 cells). Lines closer together than a fraction of a cell
+  are merged, because the narrowest cell sets the time step of the whole run: vias less
+  than `res`/3 apart share one line, and so do ends of different ports and components less
+  than `res`/16 apart, with the components placed on that line. Boards can have vias a
+  fraction of a micrometre apart (issue #2). With a line each, the time step dropped by about
+  a thousand times and the run stopped at the step limit with an invalid result.
 - **Excitation per source:**
   - Clock and data lines: port from the driver pad perpendicular to the reference plane (33 Ω).
     Receivers are capacitors with the load capacitance and a 10 kΩ bleeder resistor;
@@ -75,6 +80,12 @@ then int16 blocks in centi-dB of |H|² per A² (source by source, within that fr
 frequency), arranged like the app's volumes (`index = ix + nx·(iy + ny·iz)`).
 
 ## Checking plausibility
+
+`test_mesh.py` checks the grid rules without an openEMS run:
+
+```bash
+tools/openems/.venv/bin/python tools/openems/test_mesh.py
+```
 
 `run_job.py` reports, per source, the input impedance at the lowest frequency. A loop of a
 few millimetres has a few nH, i.e. ohms (of that order) at a few tens of MHz. If |Zin| is below 0.5 Ω,
