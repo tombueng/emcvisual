@@ -1027,7 +1027,8 @@ Afterwards the app shows the origin everywhere:
 - in the report.
 
 The values are only as good as the identification of the parts; check the "assumed" ones first.
-Capacitor data in the scenario (capacitance, ESR, ESL) is also used by the full-wave job.
+Capacitor data in the scenario (capacitance, ESR, ESL) is also used by the full-wave job; the
+full wave itself leaves the ESL out (see [section 9](#9-full-wave-with-openems)).
 
 ---
 
@@ -1148,7 +1149,8 @@ the browser: the app exports a job, a script computes it, the app loads the resu
    ```
 
    Options: `--res 0.8` (cell size above the board in mm; coarser is faster), `--sources id1,id2`
-   (only these sources), `--max-steps 100000`, `--keep` (keep the working folder). One source of
+   (only these sources), `--max-steps 100000`, `--caps esr` (every board capacitor as its series
+   resistance), `--keep` (keep the working folder). One source of
    the demo board takes about 2 minutes with 1 mm cells and 10–15 minutes with 0.6 mm cells on
    16 cores.
 5. Click **Load result** and choose `<board>.fullwave.bin`, or drop it on the window. The panel
@@ -1164,11 +1166,14 @@ Notes:
 - If the board changed since the export, the panel warns "The result belongs to another version of
   the board."
 - Limits stated by the app: 0.5–1 mm grid, copper as a perfect conductor (resonances rather too
-  sharp), simplified parts (capacitors as shorts, the switch as a resistor), no cables, no
-  enclosure; the current spectrum still comes from the source model.
+  sharp), simplified parts (capacitors without series inductance, as shorts or as plain
+  capacitances; the switch as a resistor), no cables, no enclosure; the current spectrum still
+  comes from the source model.
 - **Plausibility:** `run_job.py` reports, per source, the input impedance at the lowest frequency.
   A loop of a few millimetres should show a few ohms at a few tens of MHz. Below 0.5 Ω the port is
-  short-circuited (pads closer than one cell merged); recompute with a finer `--res`.
+  short-circuited (pads closer than one cell merged); recompute with a finer `--res`. It also
+  warns when a run stopped at the step limit; if it says the field energy rose again, the run was
+  unstable and the result is not valid.
 
 Background: [future/STAGE-3-FULL-WAVE.md](future/STAGE-3-FULL-WAVE.md).
 

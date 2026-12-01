@@ -30,6 +30,8 @@ from openEMS.physical_constants import EPS0
 RESULT_KIND = 'pcb-field-fullwave-result'
 MAGIC = b'PCBFW1\0\0'
 NO_VALUE = -32768
+CAP_SHORT_OHM = 1.0     # a capacitor with less reactance than this at the lowest frequency is a short
+RISE_UNSTABLE_DB = 6    # field energy this far above its lowest point, with nothing driving it
 
 
 def log(*a):
@@ -118,16 +120,37 @@ def mesh_lines(job, src, res):
 
 # --- model ---------------------------------------------------------------------------------------
 
-def build(job, src, res, fmax, sim_path):
+def cap_element(c, fmin, mode):
+    """openEMS lumped element values for one board capacitor.
+
+    Not a series R-L-C: openEMS' element for that lets the field energy grow again late in a
+    run, long after the pulse, until the numbers are meaningless. So a capacitor is either its
+    series resistance (it is a short in the whole frequency range) or a plain capacitance with
+    the same bleeder as the loads. The series inductance is left out in both cases; the cell the
+    element sits in has some of its own. mode 'esr' makes every capacitor a resistance."""
+    if mode == 'esr' or 1 / (2 * np.pi * fmin * c['c']) <= CAP_SHORT_OHM:
+        return {'R': c.get('esr', 0.02)}
+    return {'C': c['c'], 'R': 10e3}
+
+
+def pulse(fmax):
+    """Time constant and centre of the excitation pulse, seconds."""
+    tau = 1 / (np.pi * (1.5 * fmax / 2.78) * np.sqrt(2))
+    return tau, 4 * tau
+
+
+def pulse_end(fmax):
+    return 2 * pulse(fmax)[1]
+
+
+def build(job, src, res, fmax, sim_path, caps_mode='auto'):
     fd = openEMS(NrTS=int(job['maxSteps']), EndCriteria=10 ** (job['endCriteriaDb'] / 10))
     # derivative of a Gaussian: no DC part. A plain Gaussian from 0 Hz drives a lasting current
     # through every closed loop of ideal metal (planes, vias, straps), so the field energy
     # never decays and the run cannot stop. Spectrum ∝ f·exp(-(π f τ)²), peak at fe/2.78 and
     # -20 dB at fe = 1.5·fmax, so the top frequency is not at the edge; about -24 dB at 20 MHz
     # for 1 GHz (fine: results are per ampere of port current).
-    fp = 1.5 * fmax / 2.78
-    tau = 1 / (np.pi * fp * np.sqrt(2))
-    t0 = 4 * tau
+    tau, t0 = pulse(fmax)
     fd.SetCustomExcite(f'-(t-{t0:.6e})/{tau:.6e}*exp(-((t-{t0:.6e})/{tau:.6e})^2)', 1.5 * fmax, 1.5 * fmax)
     fd.SetBoundaryCond(['PML_8'] * 6)
     csx = ContinuousStructure()
@@ -212,13 +235,13 @@ def build(job, src, res, fmax, sim_path):
     for k, s in enumerate(src['shorts']):
         a, b = snap(s['start']), snap(s['stop'])
         copper_own.AddCurve([[a[0], b[0]], [a[1], b[1]], [a[2], b[2]]], priority=OWN)
-    # the board's capacitors as series R-L-C (ESR 20 mΩ, ESL 0.5 nH): they tie the planes
-    # together like on the real board; a capacitor that is a strap of this hot loop stays a strap
+    # the board's capacitors (see cap_element): they tie the planes together like on the real
+    # board; a capacitor that is a strap of this hot loop stays a strap
     strapped = {frozenset(x['label'].split('-')) for x in src['shorts']}
     for k, c in enumerate(job.get('caps', [])):
         if frozenset(c['label'].split('-')) in strapped:
             continue
-        el = csx.AddLumpedElement(f'cap{k}', ny=c['dir'], caps=True, R=c.get('esr', 0.02), L=c.get('esl', 0.5e-9), C=c['c'], LEtype=1)
+        el = csx.AddLumpedElement(f'cap{k}', ny=c['dir'], caps=True, **cap_element(c, min(job['freqs']), caps_mode))
         el.AddBox(snap(c['start']), snap(c['stop']), priority=17)
 
     # ports and lumped parts above the isolation (it would clear their edges between two pads)
@@ -249,6 +272,46 @@ def build(job, src, res, fmax, sim_path):
 
 
 # --- results -------------------------------------------------------------------------------------
+
+def energy_rise_db(steps, energy, pulse_end):
+    """How far the field energy ended above its lowest point after the pulse, in dB. Medians of
+    a few samples, because the energy of a ringing board swings by several dB from one to the next."""
+    e = np.array([v for n, v in zip(steps, energy) if n > pulse_end], dtype=float)
+    w = min(9, len(e) // 3)
+    if w < 1:
+        return 0.0
+    med = np.array([np.median(e[i:i + w]) for i in range(len(e) - w + 1)])
+    return float(10 * np.log10(max(med[-1], 1e-300) / max(med.min(), 1e-300)))
+
+
+def run_state(sim, max_steps, pulse_seconds):
+    """Steps run, whether the end criterion stopped the run, and the late energy rise, from the
+    files openEMS writes with dump_statistics."""
+    with open(os.path.join(sim, 'openEMS_stats.txt')) as f:
+        values = [float(line.split()[0]) for line in f if line.strip()]
+    dt, steps = values[1], int(values[2])
+    ts, energy = [], []
+    with open(os.path.join(sim, 'openEMS_run_stats.txt')) as f:
+        for line in f:
+            col = line.split()
+            if len(col) == 4 and not line.startswith('%'):
+                ts.append(float(col[1]))
+                energy.append(float(col[3]))
+    return {'steps': steps, 'converged': steps < max_steps,
+            'energyRiseDb': round(energy_rise_db(ts, energy, pulse_seconds / dt), 1)}
+
+
+def run_warning(state, end_db):
+    """What to tell the user about a run that did not end by itself, or None."""
+    if state['converged']:
+        return None
+    if state['energyRiseDb'] > RISE_UNSTABLE_DB:
+        return (f"the field energy rose again by {state['energyRiseDb']:.0f} dB after its lowest point although "
+                f"nothing drives it any more: the run is numerically unstable and the result is not valid."
+                f" Try --caps esr.")
+    return (f"stopped at the step limit ({state['steps']}) before the energy fell to {end_db} dB; "
+            f"the result may be inaccurate. Raise --max-steps.")
+
 
 def read_dump(path, freqs):
     """|H|² per frequency on the dump mesh (x, y, z), plus the mesh lines in mm."""
@@ -320,6 +383,9 @@ def main():
     ap.add_argument('--sources', help='comma-separated source ids (default: all)')
     ap.add_argument('--max-steps', type=int, help='upper limit of time steps per source')
     ap.add_argument('--threads', type=int, default=0)
+    ap.add_argument('--caps', choices=['auto', 'esr'], default='auto',
+                    help='board capacitors: auto = small ones as capacitance, the rest as their series '
+                         'resistance; esr = all as series resistance')
     ap.add_argument('--keep', action='store_true', help='keep the openEMS run folders')
     a = ap.parse_args()
 
@@ -344,11 +410,15 @@ def main():
     for s in sources:
         log(f'== {s["name"]} ({s["id"]}): {len(s["ports"])} port(s), {len(s["lumped"])} lumped, {len(s["shorts"])} shorts')
         sim = os.path.join(work, s['id'])
-        fd, ports, nf2ff, cells = build(job, s, res, fmax, sim)
+        fd, ports, nf2ff, cells = build(job, s, res, fmax, sim, a.caps)
         log(f'   mesh {cells / 1e6:.2f} M cells')
+        if job.get('caps'):
+            small = sum('C' in cap_element(c, min(freqs), a.caps) for c in job['caps'])
+            log(f"   board capacitors: {len(job['caps']) - small} as series resistance, {small} as capacitance")
         t0 = time.time()
-        fd.Run(sim, cleanup=True, verbose=0, numThreads=a.threads)
+        fd.Run(sim, cleanup=True, verbose=0, numThreads=a.threads, dump_statistics=True)
         secs = time.time() - t0
+        state = run_state(sim, int(job['maxSteps']), pulse_end(fmax))
         for p in ports:
             p.CalcPort(sim, freqs)
         i_port = np.array(ports[0].if_tot)
@@ -367,6 +437,7 @@ def main():
             'id': s['id'], 'name': s['name'], 'seconds': round(secs, 1),
             'farE3mPerA': far,
             'zin': [[float(z.real), float(z.imag)] for z in z_in],
+            **state,
         })
         log(f'   {secs:.0f} s, |Zin| at {freqs[0] / 1e6:.0f} MHz = {abs(z_in[0]):.2f} Ω')
         # a structure of this size has some nH of loop inductance, i.e. ohms at tens of MHz; far
@@ -374,6 +445,9 @@ def main():
         if abs(z_in[0]) < 0.5:
             log(f'   WARNING: |Zin| is only {abs(z_in[0]):.2f} Ω: the port looks shorted (pads closer than the '
                 f'cell size merge, e.g. SOT-23 at 0.5 mm). The result is not valid; run again with a finer --res.')
+        warning = run_warning(state, job['endCriteriaDb'])
+        if warning:
+            log(f'   WARNING: {warning}')
         if not a.keep:
             shutil.rmtree(sim, ignore_errors=True)
 
@@ -386,7 +460,7 @@ def main():
         'freqs': freqs,
         'sources': meta,
         'skipped': job.get('skipped', []),
-        'solver': {'name': 'openEMS', 'res': res, 'seconds': round(time.time() - t_all, 1)},
+        'solver': {'name': 'openEMS', 'res': res, 'caps': a.caps, 'seconds': round(time.time() - t_all, 1)},
         'encoding': 'int16 centi-dB of |H|^2 per A^2 ((A/m)^2/A^2), source-major then frequency',
     }
     out = base.replace('.openems-job', '') + '.fullwave.bin'

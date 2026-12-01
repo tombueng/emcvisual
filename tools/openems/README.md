@@ -13,8 +13,8 @@ openEMS solves Maxwell's equations in the time domain (FDTD). openEMS runs local
    ```
 
    Options: `--res 0.8` (cell size above the board in mm, coarser = faster),
-   `--sources id1,id2` (only these sources), `--max-steps 100000`, `--keep` (keep the
-   working folder).
+   `--sources id1,id2` (only these sources), `--max-steps 100000`, `--caps esr` (see below),
+   `--keep` (keep the working folder).
 3. In the app, **Load result** (or drag `<board>.fullwave.bin` onto the window) and switch
    "Magnetic field from" between "Fast" and "Full wave".
 
@@ -55,6 +55,12 @@ licensed under GPL-3.0 and is only installed locally; `run_job.py` belongs to th
   than `res`/16 apart, with the components placed on that line. Boards can have vias a
   fraction of a micrometre apart (issue #2). With a line each, the time step dropped by about
   a thousand times and the run stopped at the step limit with an invalid result.
+- **Board capacitors** tie the planes together as lumped elements. A capacitor with less than
+  1 Ω of reactance at the lowest frequency (about 8 nF at 20 MHz) is its series resistance;
+  a smaller one is a plain capacitance with a 10 kΩ bleeder. The series inductance is left
+  out. openEMS' series R-L-C element is not used: with it the field energy grew again late in
+  a run, long after the pulse, until the result was meaningless. `--caps esr` makes every
+  capacitor a resistance.
 - **Excitation per source:**
   - Clock and data lines: port from the driver pad perpendicular to the reference plane (33 Ω).
     Receivers are capacitors with the load capacitance and a 10 kΩ bleeder resistor;
@@ -81,10 +87,16 @@ frequency), arranged like the app's volumes (`index = ix + nx·(iy + ny·iz)`).
 
 ## Checking plausibility
 
-`test_mesh.py` checks the grid rules without an openEMS run:
+`run_job.py` warns when a source's run stopped at the step limit instead of at −30 dB of
+residual energy. If the energy had risen again by more than 6 dB after its lowest point, the
+run is numerically unstable and the result is not valid. `steps`, `converged` and
+`energyRiseDb` are stored per source in the result file's header.
+
+`test_run_job.py` checks the grid rules, the capacitor model and these warnings without an
+openEMS run:
 
 ```bash
-tools/openems/.venv/bin/python tools/openems/test_mesh.py
+tools/openems/.venv/bin/python tools/openems/test_run_job.py
 ```
 
 `run_job.py` reports, per source, the input impedance at the lowest frequency. A loop of a
